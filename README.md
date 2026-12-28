@@ -11,17 +11,17 @@
 
 **[ MP3 / MP4 EXTRACTION UTILITY — BUILT ON YT-DLP ]**
 
-![Python](https://img.shields.io/badge/python-3.8+-00FF41?style=flat-square\&logo=python\&logoColor=black\&labelColor=0D0D0D)
-![yt-dlp](https://img.shields.io/badge/yt--dlp-required-00FF41?style=flat-square\&labelColor=0D0D0D)
-![FFmpeg](https://img.shields.io/badge/ffmpeg-required-00FF41?style=flat-square\&labelColor=0D0D0D)
-![Deno](https://img.shields.io/badge/deno-required-00FF41?style=flat-square\&labelColor=0D0D0D)
+![Python](https://img.shields.io/badge/python-3.11+-00FF41?style=flat-square&logo=python&logoColor=black&labelColor=0D0D0D)
+![yt-dlp](https://img.shields.io/badge/yt--dlp-required-00FF41?style=flat-square&labelColor=0D0D0D)
+![FFmpeg](https://img.shields.io/badge/ffmpeg-required-00FF41?style=flat-square&labelColor=0D0D0D)
+![Deno](https://img.shields.io/badge/deno-required-00FF41?style=flat-square&labelColor=0D0D0D)
 ![License](https://img.shields.io/badge/license-MIT-00FF41?style=flat-square&labelColor=0D0D0D)
 
 </div>
 
 ---
 
-## > SYSTEM\_OVERVIEW
+## > SYSTEM_OVERVIEW
 
 A Python CLI tool that connects to the YouTube data stream and extracts either the full **MP4** signal (with selectable resolution) or an isolated **MP3** audio channel (with selectable bitrate).
 
@@ -36,12 +36,14 @@ A Python CLI tool that connects to the YouTube data stream and extracts either t
 
 ## > REQUIREMENTS
 
-|Component|Purpose|
+| Component | Purpose |
 |-|-|
-|**Python 3.8+**|Runtime environment|
-|[**yt-dlp**](https://github.com/yt-dlp/yt-dlp)|Core extraction engine|
-|[**FFmpeg**](https://ffmpeg.org/)|Merges video/audio streams, converts to MP3|
-|[**Deno**](https://deno.com/)|Solves YouTube's JS "n challenge" — without it, only thumbnails are reachable|
+| **Python 3.11+** | Runtime environment (3.10 is deprecated by yt-dlp) |
+| [**yt-dlp**](https://github.com/yt-dlp/yt-dlp) `[default]` | Core extraction engine — the `[default]` extra also installs `yt-dlp-ejs`, the YouTube challenge solver |
+| [**FFmpeg**](https://ffmpeg.org/) | Merges video/audio streams, converts to MP3 |
+| [**Deno**](https://deno.com/) | Runs the solver for YouTube's JS "n/sig challenge" — without it, only thumbnails are reachable |
+
+> **Note:** YouTube changes its player every few weeks. yt-dlp, `yt-dlp-ejs` and Deno must be kept up to date, or downloads will break (see TROUBLESHOOTING).
 
 ---
 
@@ -50,7 +52,7 @@ A Python CLI tool that connects to the YouTube data stream and extracts either t
 ### [1] Install the Python package
 
 ```bash
-pip install yt-dlp
+pip install -U "yt-dlp[default]"
 ```
 
 ### [2] Install FFmpeg
@@ -87,6 +89,13 @@ curl -fsSL https://deno.land/install.sh | sh
 python YTDownloader.py
 ```
 
+### [5] Keep it updated (do this whenever downloads start failing)
+
+```bash
+pip install -U "yt-dlp[default]"
+deno upgrade
+```
+
 ---
 
 ## > USAGE
@@ -114,32 +123,71 @@ YouTube occasionally flags automated requests and demands login verification. Wh
 YouTube rotates account cookies as a security measure -- cookies pulled from an already-open, regular browser tab may be dead on arrival. Follow this sequence exactly:
 
 ```
-[1] Open a new Browsing window with an unofficial or a second Google account
-[2] Open the video you want to download from youtube
-[3] Watch the Ads to make a temporary token
-[4] Export the youtube.com cookies using an extension
+[1] Open a NEW private/incognito window and log into YouTube
+    (use a secondary / throwaway Google account)
+[2] In that SAME tab, go to https://www.youtube.com/robots.txt
+    (it must be the only private tab open)
+[3] Export the youtube.com cookies using an extension
     (e.g. "Get cookies.txt LOCALLY")
+[4] Close the private window right away — never reopen that session
 [5] Point the script to the exported cookies.txt path
 ```
 
+---
 
+## > TROUBLESHOOTING: JS CHALLENGE / "The page needs to be reloaded"
+
+If the log shows warnings like `Error solving challenge requests using "deno" provider`, `n challenge solving failed`, or the download ends with `The page needs to be reloaded`, the problem is usually the challenge solver, not your cookies. YouTube shipped a new player that the installed solver can't handle yet.
+
+```
+[1] pip install -U "yt-dlp[default]"          # updates yt-dlp + yt-dlp-ejs together
+[2] pip install -U --pre "yt-dlp[default]"    # nightly build — gets player fixes first
+[3] deno upgrade                              # update the JS runtime
+[4] Re-export a fresh cookies.txt (see above)
+[5] The script lets yt-dlp fetch the newest solver from GitHub — make sure github.com is reachable
+[6] Still failing? The fix may not be released upstream yet — wait for a new yt-dlp release
+```
+
+> Python 3.10 triggers a deprecation warning from yt-dlp. Upgrade to 3.11 or newer.
+
+---
+
+## > TROUBLESHOOTING: STUCK OR SILENT FAILURES
+
+If the script seems frozen or exits with no clear reason, turn on verbose logging to see exactly where it stalls:
+
+```
+# Windows (cmd)
+set YTD_DEBUG=1
+python YTDownloader.py
+
+# Windows (PowerShell)
+$env:YTD_DEBUG=1; python YTDownloader.py
+
+# macOS / Linux
+YTD_DEBUG=1 python YTDownloader.py
+```
+
+> Running the `.exe` from an already-open terminal (not by double-click) keeps the window open so you can read any error.
+
+---
 
 ## > OR Quick start:
 
-> Don't want to set up Python? Skip the installation steps above and
+> Don't want to set up Python? Skip the Python steps above and
+> [download the latest prebuilt standalone `.exe`](https://github.com/CryptoskinR/YTDownloader/releases/latest) from the Releases page.
 
-> [download the prebuilt standalone `LastVersion.exe`] from [here...](https://github.com/CryptoskinR/YTDownloader/releases/download/v1.1.0/YTDownloader-standalone1.1.0.exe)
-
-> Just keep in mind FFmpeg and Deno are still required separately (see step 2 and 3 above).
+> FFmpeg and Deno are still required separately (see steps 2 and 3 above).
 
 > Windows only for now.
 
-> **⚠️Windows SmartScreen may flag this file since it's unsigned and newly published⚠️**
+> **⚠️ yt-dlp is frozen inside the `.exe` at build time.** When YouTube changes its player, an old `.exe` stops working until a new release is published. For the newest fixes, use the Python version and update it with `pip install -U "yt-dlp[default]"`.
 
+> **⚠️ Windows SmartScreen may flag this file since it's unsigned and newly published ⚠️**
 > Click "More info" → "Run anyway" to proceed.
 > This is expected for new open-source executables and does not indicate malware.
 
-
+---
 
 ## > DISCLAIMER
 
@@ -168,4 +216,3 @@ for how it is used.
 *This tool is intended for content you own or have explicit permission to download. Copyright laws and YouTube's Terms of Service vary by jurisdiction -- **use responsibly**.*
 
 </div>
-

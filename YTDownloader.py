@@ -1,18 +1,63 @@
 #!/usr/bin/env python3
 """
 YTDownloader with MP3 / MP4 format and quality selection
-Requires: yt-dlp and ffmpeg
+Requires: yt-dlp[default], ffmpeg, deno
 """
 
+import atexit
 import os
+import shutil
 import sys
+import tempfile
+import traceback
 
 try:
     import yt_dlp
-except ImportError:
-    print("The yt-dlp library is not installed. Run this command first:")
-    print("    pip install yt-dlp")
+except ImportError as e:
+    # Show the REAL import error: a broken/partial install (or a bad PyInstaller
+    # build) raises the same ImportError as a missing package.
+    print(f"Could not import yt-dlp: {e}")
+    print('Install / update it with:  pip install -U "yt-dlp[default]"')
+    input("Press Enter to exit...")
     sys.exit(1)
+
+
+MAX_COOKIE_ATTEMPTS = 2   # hard cap: no endless cookie retries
+SESSION = {"browser": None, "file": None}   # cookies that worked, reused for next links
+_TEMP_FILES = []
+
+
+def _cleanup_temp():
+    for p in _TEMP_FILES:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+atexit.register(_cleanup_temp)
+
+
+def check_tools():
+    if not shutil.which("ffmpeg"):
+        print("[!] FFmpeg not found in PATH - merging / MP3 conversion will fail.")
+    if not shutil.which("deno"):
+        print("[!] Deno not found in PATH - YouTube challenge solving will fail.")
+        print("    Install it and restart your terminal.")
+
+
+def short_error(e):
+    text = str(e).strip()
+    return text[:500] if text else repr(e)
+
+
+def needs_login(err_text):
+    t = err_text.lower()
+    markers = (
+        "sign in", "not a bot", "login_required", "log in", "cookies",
+        "page needs to be reloaded", "confirm your age", "age-restricted",
+    )
+    return any(m in t for m in markers)
 
 
 def get_base_opts(cookies_browser=None, cookies_file=None):
@@ -23,7 +68,20 @@ def get_base_opts(cookies_browser=None, cookies_file=None):
         # Required for YouTube's JS "n challenge" (needed to get real video/audio
         # formats instead of just thumbnail images). See: yt-dlp/yt-dlp wiki/EJS
         "remote_components": {"ejs:github"},
+        # A link like ...&list=RD... downloads only that single video
+        "noplaylist": True,
+        # Timeouts so a bad network / stuck solver can't hang forever
+        "socket_timeout": 30,
+        "retries": 2,
+        "extractor_retries": 1,
+        # Safer filenames on Windows (illegal characters, very long titles)
+        "windowsfilenames": True,
+        "trim_file_name": 150,
     }
+    # Troubleshooting: set YTD_DEBUG=1 to see exactly where it stalls
+    if os.environ.get("YTD_DEBUG"):
+        opts["quiet"] = False
+        opts["verbose"] = True
     if cookies_file:
         opts["cookiefile"] = cookies_file
     elif cookies_browser:
@@ -58,13 +116,63 @@ def choose_cookies_method():
             return None, None
 
     elif method == "2":
-        path = input("Enter the full path to your cookies.txt file: ").strip()
-        if path and os.path.isfile(path):
-            return None, path
-        print("File not found.")
+        for _ in range(3):
+            raw = input("Enter the full path to your cookies.txt file (Enter to cancel): ").strip()
+            raw = raw.strip('"').strip("'")   # Windows "Copy as path" adds quotes
+            if not raw:
+                return None, None
+            path = os.path.abspath(os.path.expanduser(raw))
+            if os.path.isfile(path):
+                # Work on a temp COPY so yt-dlp never rewrites your original file
+                fd, tmp = tempfile.mkstemp(suffix=".txt", prefix="ytd_cookies_")
+                os.close(fd)
+                shutil.copyfile(path, tmp)
+                _TEMP_FILES.append(tmp)
+                return None, tmp
+            print(f"File not found: {path}")
+        print("Too many invalid paths.")
         return None, None
 
     return None, None
+
+
+def fetch_info(url):
+    """Returns (info, cookies_browser, cookies_file) or (None, None, None).
+    Cookie retries are capped, so this can never loop forever."""
+    browser, cfile = SESSION["browser"], SESSION["file"]
+    try:
+        return get_video_info(url, browser, cfile), browser, cfile
+    except Exception as e:
+        print(f"\nError fetching video info: {short_error(e)}")
+        if not needs_login(str(e)):
+            return None, None, None
+
+    print("\nYouTube is requesting login verification.")
+    for attempt in range(1, MAX_COOKIE_ATTEMPTS + 1):
+        browser, cfile = choose_cookies_method()
+        if not (browser or cfile):
+            print("Cannot continue without cookies.")
+            return None, None, None
+
+        print("\nRetrying with cookies (this can take a little while)...")
+        try:
+            info = get_video_info(url, browser, cfile)
+            SESSION["browser"], SESSION["file"] = browser, cfile
+            return info, browser, cfile
+        except Exception as e2:
+            print(f"Error fetching video info (with cookies): {short_error(e2)}")
+            print("\nIf using browser cookies, make sure the browser is FULLY closed")
+            print("(check Task Manager for leftover processes) - or use cookies.txt.")
+            print("\nIf using cookies.txt, export it from a NEW private window:")
+            print("log in, open youtube.com/robots.txt in the SAME tab, export,")
+            print("then close the window right away.")
+            if attempt < MAX_COOKIE_ATTEMPTS:
+                again = input("\nTry another cookie option? (y/n): ").strip().lower()
+                if again not in ("y", "yes"):
+                    break
+
+    print("Could not authenticate. Giving up on this link.")
+    return None, None, None
 
 
 def list_video_qualities(info):
@@ -76,12 +184,57 @@ def list_video_qualities(info):
     return sorted(heights, reverse=True)
 
 
+def is_writable(folder):
+    try:
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".ytd_write_test_")
+        os.close(fd)
+        os.remove(tmp)
+        return True
+    except OSError:
+        return False
+
+
 def choose_output_folder():
     folder = input("Destination folder to save the file (press Enter for current folder): ").strip()
-    if not folder:
-        folder = os.getcwd()
-    os.makedirs(folder, exist_ok=True)
+    folder = folder.strip('"').strip("'")
+    folder = os.path.abspath(os.path.expanduser(folder)) if folder else os.getcwd()
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        pass
+
+    if not is_writable(folder):
+        print(f"\n[!] Cannot write to: {folder}")
+        print("    (protected folder, 'Run as administrator' start folder like System32,")
+        print("     or Windows 'Controlled folder access' blocking this program)")
+        fallback = os.path.join(os.path.expanduser("~"), "Downloads")
+        try:
+            os.makedirs(fallback, exist_ok=True)
+        except OSError:
+            pass
+        if is_writable(fallback):
+            print(f"    Using fallback folder instead: {fallback}\n")
+            return fallback
+        print("    Fallback folder is not writable either.")
     return folder
+
+
+def run_download(url, ydl_opts):
+    """Runs a download; returns True on success, False on failure (never raises)."""
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+        return True
+    except Exception as e:
+        print(f"\nDownload failed: {short_error(e)}")
+        if "permission denied" in str(e).lower():
+            print("\nPermission problem - check:")
+            print("  - the same file is open in a player / another program")
+            print("  - leftover .part / .ytdl files from a previous run (delete them)")
+            print("  - the folder is protected (Program Files, System32, OneDrive sync lock)")
+            print("  - antivirus or Windows 'Controlled folder access' is blocking the app")
+            print("  Try a simple folder like C:\\Users\\<you>\\Downloads")
+        return False
 
 
 def download_mp4(url, height, out_folder, cookies_browser=None, cookies_file=None):
@@ -92,8 +245,7 @@ def download_mp4(url, height, out_folder, cookies_browser=None, cookies_file=Non
         "outtmpl": os.path.join(out_folder, "%(title)s.%(ext)s"),
         "progress_hooks": [progress_hook],
     })
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+    return run_download(url, ydl_opts)
 
 
 def download_mp3(url, bitrate, out_folder, cookies_browser=None, cookies_file=None):
@@ -110,8 +262,7 @@ def download_mp3(url, bitrate, out_folder, cookies_browser=None, cookies_file=No
         ],
         "progress_hooks": [progress_hook],
     })
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+    return run_download(url, ydl_opts)
 
 
 def progress_hook(d):
@@ -127,36 +278,13 @@ def main():
     print("=== YTDownloader ===\n")
     url = input("Enter the YouTube video URL: ").strip()
     if not url:
-        print("No URL entered. Exiting.")
+        print("No URL entered.")
         return
 
-    cookies_browser = None
-    cookies_file = None
     print("\nFetching video info...")
-    try:
-        info = get_video_info(url)
-    except Exception as e:
-        err_text = str(e)
-        if "Sign in to confirm" in err_text or "bot" in err_text.lower():
-            print("YouTube is requesting login verification.")
-            cookies_browser, cookies_file = choose_cookies_method()
-            if cookies_browser or cookies_file:
-                try:
-                    info = get_video_info(url, cookies_browser, cookies_file)
-                except Exception as e2:
-                    print(f"Error fetching video info (with cookies): {e2}")
-                    print("\nIf using Chrome cookies, make sure Chrome is FULLY closed")
-                    print("(check Task Manager for any leftover chrome.exe process)")
-                    print("or use the cookies.txt export method instead.")
-                    print("\nIf using cookies.txt, make sure you exported it WHILE on")
-                    print("youtube.com and logged in (not from another tab/site).")
-                    return
-            else:
-                print("Cannot continue without cookies. Exiting.")
-                return
-        else:
-            print(f"Error fetching video info: {e}")
-            return
+    info, cookies_browser, cookies_file = fetch_info(url)
+    if info is None:
+        return
 
     title = info.get("title", "Unknown")
     print(f"Video title: {title}\n")
@@ -183,7 +311,7 @@ def main():
             print("Invalid choice.")
             return
         print(f"\nDownloading at {height}p...")
-        download_mp4(url, height, out_folder, cookies_browser, cookies_file)
+        ok = download_mp4(url, height, out_folder, cookies_browser, cookies_file)
 
     elif choice == "2":
         print("\nChoose the audio quality (bitrate):")
@@ -197,22 +325,38 @@ def main():
             print("Invalid choice.")
             return
         print(f"\nDownloading audio at {bitrate} kbps...")
-        download_mp3(url, bitrate, out_folder, cookies_browser, cookies_file)
+        ok = download_mp3(url, bitrate, out_folder, cookies_browser, cookies_file)
 
     else:
         print("Invalid choice.")
         return
 
-    print(f"\n✅ File saved successfully to:\n{out_folder}")
+    if ok:
+        print(f"\n✅ File saved successfully to:\n{out_folder}")
+    else:
+        print("\n❌ Download did not complete.")
 
 
 if __name__ == "__main__":
+    check_tools()
     while True:
-        main()
+        try:
+            main()
+        except KeyboardInterrupt:
+            print("\nCancelled.")
+        except Exception:
+            # Any unexpected crash is shown, but the app keeps running so the
+            # "download another link?" question is always reached.
+            print("\nUnexpected error:")
+            traceback.print_exc()
+
         print("\nDo you want to download another link?")
         print("  1) Yes")
         print("  2) No")
-        again_choice = input("Choice (1 or 2): ").strip()
+        try:
+            again_choice = input("Choice (1 or 2): ").strip()
+        except (KeyboardInterrupt, EOFError):
+            again_choice = "2"
         if again_choice == "1":
             print("\n" + "-" * 50 + "\n")
             continue
